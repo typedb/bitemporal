@@ -1,5 +1,5 @@
 """Writing one timeline inside a transaction: the clock guard, planning changes in memory, and writing
-the net result with its overlap check."""
+the net result with its lock and overlap check."""
 
 from __future__ import annotations
 
@@ -49,6 +49,7 @@ class TimelineChanges:
         plan = self._overlay.net_plan()
         if plan.is_empty:
             return False
+        _driver.rows(self._tx, _queries.lock_timeline_query(self._timeline, self._system_time))
         self._write(plan)
         self._check_no_overlaps()
         return True
@@ -72,8 +73,9 @@ class TimelineChanges:
 def _check_clock(tx: Transaction, timeline: TimelineKey[Any], system_time: datetime) -> None:
     latest = _latest_system_time(tx, timeline)
     if latest is not None and system_time <= latest:
-        raise ClockSkewError(f"system time {system_time.isoformat()} is not after this timeline's latest "
-                             f"system time {latest.isoformat()}")
+        raise ClockSkewError(f"this write's system time, {system_time.isoformat()}, isn't later than the last write "
+                             f"to {timeline!r}, at {latest.isoformat()}. Each write to a timeline needs a later "
+                             "system time than the one before.")
 
 
 def _latest_system_time(tx: Transaction, timeline: TimelineKey[Any]) -> datetime | None:

@@ -7,6 +7,9 @@ handle, which you get from its fact type and identity:
 emp = fb.timeline(Employment, employee=alex)
 ```
 
+Here `alex` is a person, or a [reference](modelling.md#referring-to-entities) to one, such as
+`Person.ref("P-1001")`.
+
 A write closes the versions it changes, at its system time, and inserts their replacements. Versions whose
 content it doesn't change are left alone, so a write that changes nothing records nothing. Adjacent versions
 are never merged, even if their content ends up equal.
@@ -97,6 +100,6 @@ Using a transaction outside its `with` block raises `RuntimeError`.
 - The clock must have moved on since the timeline's last write, or the write raises `ClockSkewError`.
 - The timeline's current versions must not overlap in valid time after the write, or the write is rolled
   back with `OverlapError`. Correct writes can't cause this; it catches data that is already corrupt.
-- If a concurrent transaction changed the same versions, the commit raises `ConcurrentWriteError`, and the
-  write can be retried. Concurrent writes into the same gap in valid time aren't detected; `fb.check()`
-  finds the overlaps they leave.
+- If a concurrent transaction wrote to the same timeline, the commit raises `ConcurrentWriteError`, and
+  the write can be retried. Every write updates its timeline's lock, a `timeline-lock` entity, so two
+  writes to one timeline conflict even when they change different parts of its valid time.

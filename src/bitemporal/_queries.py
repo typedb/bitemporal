@@ -12,7 +12,18 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from ._fields import BASE_FACT_LABEL, SYSTEM_FROM, SYSTEM_TO, VALID_FROM, VALID_TO, Cardinality, FieldInfo
+from ._fields import (
+    BASE_FACT_LABEL,
+    LAST_WRITE_LABEL,
+    SYSTEM_FROM,
+    SYSTEM_TO,
+    TIMELINE_KEY_LABEL,
+    TIMELINE_LOCK_LABEL,
+    VALID_FROM,
+    VALID_TO,
+    Cardinality,
+    FieldInfo,
+)
 
 if TYPE_CHECKING:
     from ._filters import ResolvedComparison
@@ -99,8 +110,9 @@ VERSION = f"${VERSION_NAME}"
 """The variable that every read binds to a version. A user's ``match=`` pattern names the fact with it too."""
 
 
-def timeline_pattern(timeline: TimelineKey[Any]) -> str:
-    """Binds ``$f`` to every version (current or not) of the timeline: those with its subjects, or its FactId."""
+def timeline_pattern(timeline: TimelineKey[Any], variable: str = VERSION) -> str:
+    """Binds ``variable`` to every version (current or not) of the timeline: those with its subjects, or its
+    FactId. The subjects are bound to ``$s0``, ``$s1`` and so on."""
     fields = timeline.fact_type.identity_fields()
     subjects = {f"$s{i}": (field, timeline.identity[name])
                 for i, (name, field) in enumerate(fields.items()) if field.is_role}
@@ -108,7 +120,7 @@ def timeline_pattern(timeline: TimelineKey[Any]) -> str:
                 for name, field in fields.items() if not field.is_role]
     players = ", ".join(f"{field.label}: {variable}" for variable, (field, _) in subjects.items())
     links = [f"links ({players})"] if subjects else []
-    version = ", ".join([f"{VERSION} isa! {timeline.fact_type.typeql_label}", *fact_ids, *links])
+    version = ", ".join([f"{variable} isa! {timeline.fact_type.typeql_label}", *fact_ids, *links])
     return "\n  ".join([version + ";", *(entity_pattern(variable, ref) for variable, (_, ref) in subjects.items())])
 
 
@@ -194,14 +206,18 @@ def read_versions_query(fact_type: type[Fact], filter_patterns: Sequence[str],
     """Everything a read needs about each version of ``fact_type`` that passes every filter.
 
     Each filter is a pattern on ``$f`` and runs as its own stage, ending in ``select $f``, so the
-    filters' other variables can't collide with each other or with the read. The read stage returns
+    filters' other variables can't collide with each other or with the read. The type constraint shares
+    the first filter's stage, so a selective first filter, such as a timeline's identity, drives the match
+    rather than a scan of every version of the type. The read stage returns
     each version's attributes (timestamps included) as ``$attribute``, and for each role player its
     ``$role``, concrete ``$player-type`` and ``$player-key``. The two parts are independent ``try``
     blocks, so a version comes back as one row per pairing of an attribute with a role player, for the
     caller to de-duplicate. ``player_key_labels`` lists the key attributes of every entity type that
     can play one of the fact's roles; TypeDB rejects a pattern naming a key no player could own.
     """
-    filters = [f"{VERSION} isa! {fact_type.typeql_label};", *filter_patterns]
+    is_type = f"{VERSION} isa! {fact_type.typeql_label};"
+    first, *rest = filter_patterns or [""]
+    filters = [f"{is_type}\n  {first}".rstrip(), *rest]
     stages = [f"match\n  {pattern}\nselect {VERSION};" for pattern in filters]
     stages.append(f"match\n  try {{ {VERSION} has $attribute; }};\n"
                   f"  try {{ {VERSION} links ($role: $player); $player isa! $player-type, has $player-key; "
@@ -224,8 +240,15 @@ def latest_system_time_query(timeline: TimelineKey[Any]) -> str:
 
 
 def overlapping_versions_query(timeline: TimelineKey[Any]) -> str:
-    """Rows for each current version of the timeline that overlaps another, via ``overlapping-current-facts``."""
-    return (f"match\n  let {VERSION}, $other in overlapping-current-facts();\n  {timeline_pattern(timeline)}\n"
+    """Rows for each current version of the timeline that overlaps another. It matches within the timeline,
+    rather than calling ``overlapping-current-facts``, which searches the whole database: on every write,
+    that took time in proportion to the database's size. The overlap condition is the function's."""
+    return (f"match\n  {timeline_pattern(timeline)}\n  {timeline_pattern(timeline, '$other')}\n"
+            f"  not {{ {VERSION} is $other; }};\n"
+            f"  not {{ {VERSION} has {SYSTEM_TO} $f-st; }}; not {{ $other has {SYSTEM_TO} $other-st; }};\n"
+            f"  {VERSION} has {VALID_FROM} $f-vf; $other has {VALID_FROM} $other-vf;\n"
+            f"  not {{ $other has {VALID_TO} $other-vto; $other-vto <= $f-vf; }};\n"
+            f"  not {{ {VERSION} has {VALID_TO} $f-vto; $f-vto <= $other-vf; }};\n"
             f"select {VERSION}, $other;")
 
 
@@ -275,6 +298,30 @@ def _new_version_statement(variable: str, timeline: TimelineKey[Any], version: N
     ownerships.append(f"has {SYSTEM_FROM} {literal(system_from)}")
     head = f"{variable} isa {timeline.fact_type.typeql_label}, links ({', '.join(links)})"
     return head + ",\n    " + ",\n    ".join(ownerships) + ";"
+
+
+def timeline_lock_key(timeline: TimelineKey[Any]) -> str:
+    """The timeline's identity as one string, such as ``employment employee=person:"P-1"``: the fact type,
+    then each identity field's label and value, in label order. A role's value is the entity's key, under
+    the type that declares the key, so the key is the same whichever type a ``Ref`` to the entity names."""
+    parts = []
+    for name, field in timeline.fact_type.identity_fields().items():
+        value = timeline.identity[name]
+        if field.is_role:
+            key = value.type.key_field()
+            parts.append((field.label, f"{key.declared_by.typeql_label}:{literal(value.key, key.value_type)}"))
+        else:
+            parts.append((field.label, literal(value, field.value_type)))
+    return " ".join([timeline.fact_type.typeql_label, *(f"{label}={value}" for label, value in sorted(parts))])
+
+
+def lock_timeline_query(timeline: TimelineKey[Any], system_time: datetime) -> str:
+    """Create the timeline's lock, or set its last write to ``system_time``. Every write to the timeline
+    changes its lock, so TypeDB rejects the second of two concurrent writes to it, even when the writes
+    change no version in common."""
+    key = literal(timeline_lock_key(timeline))
+    return (f"put $lock isa {TIMELINE_LOCK_LABEL}, has {TIMELINE_KEY_LABEL} {key};\n"
+            f"update $lock has {LAST_WRITE_LABEL} {literal(system_time)};")
 
 
 def splice_query(timeline: TimelineKey[Any], close_iids: Sequence[str], new_versions: Sequence[NewVersion],

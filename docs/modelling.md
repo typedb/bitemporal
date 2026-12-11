@@ -84,7 +84,8 @@ Some names are reserved:
 - A field can't be named after one of the API's keyword arguments (`valid_from`, `valid_to`, `system_from`,
   `system_to`, `valid_at`, `known_at`, `on_gap`), or after anything every entity or fact already has
   (`typeql_label`, `tql`, `fields`, `content`, `identity`, `ref` and so on), which it would hide.
-- A type can't use a base schema label: `bitemporal-fact`, `fact-id` or one of the four timestamps.
+- A type can't use a base schema label: `bitemporal-fact`, `fact-id`, one of the four timestamps,
+  `timeline-lock`, `timeline-key` or `last-write`.
 - No role can be named `subject`.
 
 ## The model
@@ -100,15 +101,26 @@ ordinary attribute.
 
 ## Instances
 
-Entity and fact instances are immutable, and compare by value. `Person.ref("P-1001")` returns a `Ref`,
-which refers to an entity without loading it. Wherever a role player is expected, an entity or a `Ref`
-works. Role players are always returned as `Ref`s.
+Entity and fact instances are immutable, and compare by value. A fact's `identity()` and `content()`
+return its field values by name.
+
+## Referring to entities
+
+Facts refer to entities by key. `Person.ref("P-1001")` returns a `Ref` to the person whose key is
+`"P-1001"`, without reading the database. Wherever a role player is expected, in a fact's fields, a
+timeline's identity or a `find` filter, pass either the entity or a `Ref` to it:
 
 ```python
 Employment(employee=Person.ref("P-1001"), employer=Company.ref("Acme"), daily_rate=100)
 ```
 
-A fact's `identity()` and `content()` return its field values by name.
+- `fb.insert(entity)` returns a `Ref` to the entity it inserted.
+- `fb.load(ref)` reads the entity a `Ref` refers to.
+- Facts read from the database hold `Ref`s for their role players.
+- An abstract type has no `ref`: use the entity's concrete type, such as `Company.ref("Acme")` rather than
+  `Organisation.ref("Acme")`.
+- Making a `Ref` doesn't check that the entity exists. A write that refers to a missing entity raises
+  `EntityNotFoundError`.
 
 ## Generated schema
 
@@ -119,10 +131,12 @@ A fact's `identity()` and `content()` return its field values by name.
 define
   attribute valid-from, value datetime-tz;    # and valid-to, system-from, system-to
   attribute fact-id @abstract;
+  attribute timeline-key, value string; attribute last-write, value datetime-tz;
   relation bitemporal-fact @abstract,
     relates subject @card(0..),
     owns valid-from @card(1..1), owns valid-to @card(0..1),
     owns system-from @card(1..1), owns system-to @card(0..1);
+  entity timeline-lock, owns timeline-key @key, owns last-write @card(1..1);
 
   relation employment sub bitemporal-fact,
     relates employee as subject @card(1..1),

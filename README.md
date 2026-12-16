@@ -1,4 +1,4 @@
-# bitemporal
+# typedb-bitemporal
 
 Enforced bitemporal facts on [TypeDB](https://typedb.com), without writing TypeQL.
 
@@ -66,6 +66,13 @@ fb.close()
 - [Reading facts](docs/reading.md): one timeline's history, and queries across timelines.
 - [Accessing TypeQL](docs/typeql.md): TypeQL fragments, raw queries, and the driver.
 - [Errors](docs/errors.md): what the library raises, and when.
+
+## Examples
+
+- [A regulatory report as of a past date](examples/regulatory-report): reproduce a report as filed, and
+  restate it with later corrections.
+- [An auditable log of agent decisions](examples/agent-decisions): check each decision against what the
+  agent knew when it made it.
 
 ## Development
 
